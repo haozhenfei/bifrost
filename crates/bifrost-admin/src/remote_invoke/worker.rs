@@ -1180,16 +1180,11 @@ impl RemoteInvokeWorker {
         let stream_id = uuid::Uuid::new_v4().to_string();
         *self.current_stream_id.write() = Some(stream_id.clone());
 
-        let url = self.relay_client.build_stream_url(&stream_id);
         info!(stream_id = %stream_id, "connecting SSE stream");
 
-        let http = bifrost_core::direct_reqwest_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| BifrostError::Network(format!("build sse client: {}", e)))?;
-
-        let response = http
-            .get(&url)
+        let response = self
+            .relay_client
+            .build_sse_request(&stream_id)
             .send()
             .await
             .map_err(|e| BifrostError::Network(format!("SSE connect failed: {}", e)))?;
@@ -1201,12 +1196,10 @@ impl RemoteInvokeWorker {
             )));
         }
 
-        if let Err(e) = self.relay_client.cancel_pending_pairings().await {
-            debug!(error = %e, "cancel_pending_pairings on SSE connect (non-fatal)");
-        } else {
-            self.pending_pairings.write().clear();
-            info!("cleared stale pending pairings on SSE reconnect");
-        }
+        // A relay/TLB may close long-lived SSE streams periodically. Reconnect
+        // must not reject active pairing offers that are still waiting for
+        // local user approval; only prune entries that are already expired.
+        self.cleanup_expired_pairings();
 
         match self.relay_client.fetch_active_grants().await {
             Ok(grants_data) => {
