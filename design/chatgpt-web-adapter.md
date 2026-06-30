@@ -118,6 +118,7 @@ ChatGPT Web 页面可能把一次回答渲染成多条 assistant message：前�
 - IM 通道：只投递过程批次和最终答案，不投递工具调用事件，避免 IM 中出现调试噪音。
 - 图片结果：ChatGPT 生成图会先缓存到本机附件目录。IM 文本卡片会移除本地图片 Markdown，随后按图片出现顺序逐张发送图片消息；CLI JSON 保留最终文本中的本地图片 Markdown，便于调用方读取附件路径。
 - DOM fallback 不能只凭文本判断最终态。文本只作为候选内容；真正允许重新提取最新消息并返回前，必须确认页面控制态已经恢复：stop/cancel 按钮消失、composer 可见且可用，且当 composer 内仍有待发送文本时提交按钮必须可见。空 composer 下 ChatGPT 会把发送位切回语音/提交控制，不能要求 send button 仍显示或处于 disabled 状态，否则会把已完成回答误判为仍在输出。“正在创建图片 / 正在生成图片 / 正在打草稿 / Drafting / Thinking”等状态文案只是额外保护，不能取代按钮状态判定。若用户 prompt 中明确要求 `N` 张图片，下载阶段以 `N` 作为最低期望数量；首次 DOM 只看到较少图片时继续滚动/监听网络补齐，避免页面懒加载导致少发最后几张。
+- DOM fallback 的候选稳定性必须基于内容签名，而不是只看文本长度。签名至少覆盖 turn/message id、最终文本、自然批次数、图片数和附件数；同长度文本变化或新增批次都必须重置稳定窗口。对短的过程性 prelude（例如“我会先筛选/搜索/整理...”）必须采用更长的稳定窗口，避免 ChatGPT Web 在真正搜索、浏览或最终答案节点出现前，把第一段计划说明误判为最终回复。微信/飞书等 IM 通道绑定 `chatgpt_web` runner 时，最终回写必须来自真正完成后的答案文本，而不是这类短 planning 段。
 - ChatGPT Web 的生成图结果有时不会出现在 `data-message-author-role="assistant"` 节点中，而是渲染成后续 `section[data-testid^="conversation-turn-"]`，正文只有 `ChatGPT 说：`，图片在 section 内的 `estuary/content` URL。DOM fallback 必须把最后一个 user turn 之后的这类 image-only section 当作 assistant 结果处理，否则 CLI/IM 会一直等待，或漏发最后一张图片；但如果 section 还只是空壳 `ChatGPT 说：` 或 `最后微调一下...`，且图片数为 0，必须继续等待。
 - DOM 提取和 `allMarkdownTexts` 自然批次必须保存完整文本，不允许使用固定字符数截断；`textLength` 只用于诊断，`response`、`last_message.md` 和 `result.json` 必须能保留长任务最终输出全文。
 

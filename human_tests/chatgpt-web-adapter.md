@@ -662,8 +662,24 @@ cargo clippy -p bifrost-admin --all-targets --all-features -- -D warnings
 - 不再出现由 run-local profile 持有的孤儿 Edge/Chrome 进程。
 - 登录态、CDP tab 池、conversation tab LRU 和浏览器复用仍由共享 profile 统一管理。
 
+### TC-CWA-29：回归 - IM 通道 ChatGPT Web 短 planning 段不能提前作为最终回复
+
+**前置条件**：`weixin` 或 mock IM provider 的当前 channel runner 指向 `chatgpt_web`；如执行真实微信链路，登录态有效且 provider 可发送 outbound。
+
+**操作步骤**：
+1. 通过微信或 mock inbound 向绑定 `chatgpt_web` runner 的 IM 会话发送一个需要联网/检索/整理的请求，例如 `帮我筛选今天或最近 24–48 小时内有证据的技术进展，按模型/Agent、开发工具、开源项目、基础设施和产品化落地分类输出。`
+2. 观察 run artifacts：`result.json`、`last_message.md`、`conversation_final.json` 和 `normalized_events.jsonl`。
+3. 观察 IM outbound 消息日志或真实微信侧收到的最终消息。
+
+**预期结果**：
+- 如果 ChatGPT Web 页面先出现 `我会按...筛选/搜索/整理...` 这类短 planning 段，adapter 不得在 8 秒短稳定窗口后直接返回。
+- DOM ready 判定使用内容签名而非仅文本长度；同长度文本变化、新增 assistant 批次、图片或附件状态变化都会重置稳定窗口。
+- `result.json.response`、`last_message.md` 和 IM 最终回写包含真正完成后的答案正文，而不是只包含第一段 planning 说明。
+- 如果页面最终只生成 planning 段且长时间无后续内容，adapter 在延长稳定窗口后可返回该文本，并在 artifacts 中保留 DOM fallback 证据，便于人工判断 ChatGPT 是否确实停止。
+
 ## 真实执行记录
 
+- 2026-06-30：执行 TC-CWA-29 代码级回归通过。先确认本机真实异常样本 `~/.bifrost/agent/im_gateway/chat_runs/1782794652027-0fa9d63d-03ce-4c28-ad10-5f6299853bac` 的 `conversation_final.json.source=dom_fallback_outcome`，`result.response` 只有短 planning 段。随后执行 `cargo test -p bifrost-admin chatgpt_web::interaction::tests --lib -- --nocapture`，12 项通过，覆盖短 planning prelude 稳定窗口延长和同长度文本变化重置 DOM ready 签名。真实微信外部链路待本次构建安装后继续回归。
 - 2026-06-25：执行 TC-CWA-28 代码级回归通过。确认 `ask_send_and_wait` 不再包含 `chatgpt_web_fresh_profile`、`with_profile_dir` 或 `cleanup_fresh_run_profile`，新建对话和续接 conversation 统一使用 `RuntimeConfig.profile_dir`。随后执行 `bash e2e-tests/tests/test_chatgpt_web_shared_profile.sh` 通过，验证 E2E 包装脚本可在不依赖真实 ChatGPT 登录的情况下阻断 run-local Chromium profile 回归。
 - 2026-06-03：执行 TC-CWA-27 通过。现场确认默认任务 `76612de33e9740bc92440ce64a98a4cb` 的 Daily Agent 当前 run `1780447855777-aa643349-f391-4050-8e48-fd166b2786e7` 使用 `runner=web` 且仍为 running；前一条真实失败样本 `1780447535923-fb3febe2-74d3-4db4-ae80-f66b21f85523` 中 `auth_probe.json` 为 `loggedIn=true/accountStatus=403`，但 `failure_diagnostics.json` 的实际页面为 `https://chatgpt.com/auth/login`，正文包含“登录即可开始聊天”，错误为 `browser_ui: composer not ready`。修复后执行 `SKIP_FRONTEND_BUILD=1 cargo test -p bifrost-admin auth_flow_pages_are_not_retryable_conversation_navigation --lib -- --nocapture` 通过，验证 ChatGPT 登录页与 Google OAuth 页面都被识别为授权流页面，且不会进入 conversation 重导航分支。
 - 2026-05-26：执行 TC-CWA-26 代码级与默认 Runner CDP 真实点击回归通过。使用用户提供的真实 ChatGPT DOM 结构确认问题形态：最终 assistant message `4cd623b5-3870-49a3-bb64-ffd3b06c769b` 中 5 张信息卡和 `5 张图片 ZIP` 都是 `button.behavior-btn` / `entity-underline`，不是 `<img>` 或 `<a href>`；历史 run `1779784377984-e0206a71-0333-4ac6-8dd5-9dd090ce24ab` 的 `conversation_final.json` 为 `imageCount=0` 且最终 response 停在 `打包下载：`。默认 Runner CDP 使用已有登录态打开 `https://chatgpt.com/c/6a155ad4-1d74-83ec-bc1d-bc1faccf276b`，点击 `大模型竞争格局` 后 dialog 出现 `alt=大模型竞争格局` 的原图 `<img>`，图片 URL 为 `backend-api/estuary/content?id=file_00000000c37c7230a857de6a3fd1c397&fn=ai_infographic_01_overview.png`，同时页面预取其余 4 张 `ai_infographic_02_timeline.png`、`ai_infographic_03_anthropic_profit.png`、`ai_infographic_04_llm_intelligence.png`、`ai_infographic_05_today_news.png`；点击 `5 张图片 ZIP` 后收到 `downloadWillBegin` / `downloadProgress completed`，下载 URL 为 `backend-api/estuary/content?id=file_000000007e9871fda9b7c4b602594f18&fn=ai_infographics_5_images.zip`，文件 `/tmp/bifrost-chatgpt-web-live-download-20260526180404/ai_infographics_5_images.zip` 大小 `1499429` 字节。修复后 targeted 单测确认 DOM 提取源码扫描 `button.behavior-btn`、输出 `artifactCount` / `chatgpt_behavior_button`，Runner 会下载 behavior 图片为本地 PNG Markdown、写入 `downloadedArtifacts`，并把 ZIP 本地链接追加到最终投递文本。
