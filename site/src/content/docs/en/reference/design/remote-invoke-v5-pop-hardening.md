@@ -4,7 +4,7 @@ description: "Automatically synced English Remote Invoke v5 PoP Hardening docume
 editUrl: false
 sidebar:
   label: "Remote Invoke v5 PoP Hardening"
-  order: 936
+  order: 937
 ---
 
 > This page is automatically synced from `docs-en/design/remote-invoke-v5-pop-hardening.md`.
