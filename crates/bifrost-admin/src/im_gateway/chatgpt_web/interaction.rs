@@ -352,13 +352,8 @@ pub(super) async fn wait_final(
                     .and_then(|v| v.as_array())
                     .map(|a| a.len())
                     .unwrap_or(0);
-                let final_text = waited
-                    .final_message
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
                 let ready_signature = dom_ready_signature(&waited);
-                let required_stable_for = required_dom_stable_for_text(final_text, dom_text_len);
+                let required_stable_for = required_dom_stable_for(dom_text_len);
                 let now = tokio::time::Instant::now();
                 let stable_since = match ready_candidate {
                     Some((ref previous_signature, since))
@@ -1650,12 +1645,16 @@ async fn extract_dom_outcome_inner(cdp: &super::CdpClient) -> DomExtractOutcome 
             (composerEl.value || composerEl.innerText || composerEl.textContent || '').trim().length
           ) : 0;
 
-          const sendBtn = document.querySelector('[data-testid="send-button"]') ||
-                          document.querySelector('[data-testid="composer-submit-button"]') ||
-                          document.querySelector('button[aria-label="Send prompt"]') ||
-                          document.querySelector('button[aria-label*="发送"]') ||
-                          document.querySelector('button[class*="composer-submit-button"]') ||
-                          document.querySelector('button.composer-submit-btn');
+          const sendButtonCandidates = Array.from(document.querySelectorAll(
+            '[data-testid="send-button"], [data-testid="composer-submit-button"], button[aria-label="Send prompt"], button[aria-label*="发送"]'
+          ));
+          const sendBtn = sendButtonCandidates.find((button) => {{
+            const label = ((button.getAttribute('aria-label') || '') + ' ' + (button.innerText || '')).trim();
+            if (/语音|听写|voice|dictat/i.test(label)) return false;
+            return /send\s*prompt|发送\s*(提示|消息|请求)?/i.test(label) ||
+              button.getAttribute('data-testid') === 'send-button' ||
+              button.getAttribute('data-testid') === 'composer-submit-button';
+          }}) || null;
           const sendButtonVisible = isVisible(sendBtn);
           const sendButtonDisabled = sendBtn ? (
             !!sendBtn.disabled ||
@@ -1926,6 +1925,13 @@ async fn extract_dom_outcome_inner(cdp: &super::CdpClient) -> DomExtractOutcome 
             "artifactCount": artifact_count,
             "artifacts": artifacts,
             "toolCalls": data.get("toolCalls").cloned().unwrap_or_else(|| json!([])),
+            "composer": {
+                "visible": data.get("composerVisible").cloned().unwrap_or(Value::Bool(false)),
+                "disabled": data.get("composerDisabled").cloned().unwrap_or(Value::Bool(true)),
+                "textLength": data.get("composerTextLength").cloned().unwrap_or(Value::from(0)),
+                "sendButtonVisible": data.get("sendButtonVisible").cloned().unwrap_or(Value::Bool(false)),
+                "sendButtonDisabled": data.get("sendButtonDisabled").cloned().unwrap_or(Value::Null),
+            },
         }),
         all_texts: if artifact_count > 0 {
             vec![final_text]
@@ -2188,14 +2194,6 @@ fn required_dom_stable_for(text_len: usize) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-fn required_dom_stable_for_text(text: &str, text_len: usize) -> std::time::Duration {
-    let base = required_dom_stable_for(text_len);
-    if dom_text_looks_like_intermediate_planning(text) {
-        return base.max(std::time::Duration::from_secs(45));
-    }
-    base
-}
-
 fn dom_ready_signature(waited: &WaitedFinal) -> String {
     let text = waited
         .final_message
@@ -2275,57 +2273,6 @@ fn dom_text_is_pending_status(normalized: &str) -> bool {
     )
 }
 
-fn dom_text_looks_like_intermediate_planning(text: &str) -> bool {
-    let normalized = normalize_dom_status_text(text);
-    if normalized.chars().count() > 360 {
-        return false;
-    }
-    let lower = normalized.to_ascii_lowercase();
-    let chinese_intro = normalized.starts_with("我会")
-        || normalized.starts_with("我先")
-        || normalized.starts_with("我来")
-        || normalized.starts_with("我将")
-        || normalized.starts_with("接下来我")
-        || normalized.starts_with("下面我");
-    let chinese_action = [
-        "筛",
-        "挑",
-        "查",
-        "搜",
-        "检索",
-        "整理",
-        "汇总",
-        "看一下",
-        "找一下",
-        "先按",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle));
-    if chinese_intro && chinese_action {
-        return true;
-    }
-
-    let english_intro = lower.starts_with("i'll ")
-        || lower.starts_with("i will ")
-        || lower.starts_with("i’m going to ")
-        || lower.starts_with("i'm going to ")
-        || lower.starts_with("let me ")
-        || lower.starts_with("i’ll ");
-    let english_action = [
-        "search",
-        "browse",
-        "look up",
-        "research",
-        "gather",
-        "check",
-        "filter",
-        "summarize",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    english_intro && english_action
-}
-
 fn dom_text_is_waiting_for_complete_reply(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     (trimmed.contains("连接已中断") && trimmed.contains("等待完整回复"))
@@ -2384,16 +2331,36 @@ pub(super) fn dom_output_in_progress_reason(data: &Value) -> Option<&'static str
     {
         return Some("output_busy");
     }
+    if !data
+        .get("composerVisible")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some("composer_not_visible");
+    }
+    if data
+        .get("composerDisabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        return Some("composer_disabled");
+    }
     let composer_text_length = data
         .get("composerTextLength")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    if composer_text_length > 0
-        && !data
-            .get("sendButtonVisible")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-    {
+    if composer_text_length > 0 {
+        return Some("composer_has_unsent_text");
+    }
+    let send_button_visible = data
+        .get("sendButtonVisible")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let send_button_disabled = data
+        .get("sendButtonDisabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if send_button_visible && !send_button_disabled {
         return Some("send_button_not_ready");
     }
     None
@@ -2410,20 +2377,6 @@ mod tests {
         assert_eq!(required_dom_stable_for(8_000).as_secs(), 15);
         assert_eq!(required_dom_stable_for(12_000).as_secs(), 30);
         assert_eq!(required_dom_stable_for(40_000).as_secs(), 30);
-    }
-
-    #[test]
-    fn required_dom_stable_for_text_extends_short_planning_preludes() {
-        let planning = "我会按你平时关注的方向筛：模型/Agent、开发工具、开源项目、基础设施和产品化落地，优先挑今天或最近 24–48 小时内有证据的技术进展。";
-        assert!(dom_text_looks_like_intermediate_planning(planning));
-        assert_eq!(
-            required_dom_stable_for_text(planning, planning.len()).as_secs(),
-            45
-        );
-        assert_eq!(
-            required_dom_stable_for_text("这是完整答案。", "这是完整答案。".len()).as_secs(),
-            8
-        );
     }
 
     #[test]
