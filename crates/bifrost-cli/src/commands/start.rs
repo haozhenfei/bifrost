@@ -62,6 +62,27 @@ fn system_proxy_reconcile_interval() -> Duration {
         None => Duration::from_secs(30),
     }
 }
+
+#[cfg(test)]
+fn with_system_proxy_reconcile_env_for_test<R>(value: Option<&str>, f: impl FnOnce() -> R) -> R {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const VAR: &str = "BIFROST_SYSTEM_PROXY_RECONCILE_SECS";
+
+    let _guard = LOCK
+        .lock()
+        .expect("system proxy reconcile env lock poisoned");
+    let prev = std::env::var(VAR).ok();
+    match value {
+        Some(v) => std::env::set_var(VAR, v),
+        None => std::env::remove_var(VAR),
+    }
+    let result = f();
+    match prev {
+        Some(v) => std::env::set_var(VAR, v),
+        None => std::env::remove_var(VAR),
+    }
+    result
+}
 #[cfg(target_os = "macos")]
 const SYSTEM_PROXY_WAKE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(target_os = "macos")]
@@ -4757,17 +4778,7 @@ mod coverage_boost {
     }
 
     fn with_reconcile_env<F: FnOnce()>(value: Option<&str>, f: F) {
-        const VAR: &str = "BIFROST_SYSTEM_PROXY_RECONCILE_SECS";
-        let prev = std::env::var(VAR).ok();
-        match value {
-            Some(v) => std::env::set_var(VAR, v),
-            None => std::env::remove_var(VAR),
-        }
-        f();
-        match prev {
-            Some(v) => std::env::set_var(VAR, v),
-            None => std::env::remove_var(VAR),
-        }
+        with_system_proxy_reconcile_env_for_test(value, f);
     }
 
     #[test]
@@ -5176,28 +5187,16 @@ mod coverage_boost_v3 {
 
     #[test]
     fn system_proxy_reconcile_interval_trims_whitespace() {
-        const VAR: &str = "BIFROST_SYSTEM_PROXY_RECONCILE_SECS";
-        let prev = std::env::var(VAR).ok();
-        std::env::set_var(VAR, " 7 ");
-        assert_eq!(system_proxy_reconcile_interval().as_secs(), 7);
-        if let Some(v) = prev {
-            std::env::set_var(VAR, v);
-        } else {
-            std::env::remove_var(VAR);
-        }
+        with_system_proxy_reconcile_env_for_test(Some(" 7 "), || {
+            assert_eq!(system_proxy_reconcile_interval().as_secs(), 7);
+        });
     }
 
     #[test]
     fn system_proxy_reconcile_interval_ignores_negative_numbers() {
-        const VAR: &str = "BIFROST_SYSTEM_PROXY_RECONCILE_SECS";
-        let prev = std::env::var(VAR).ok();
-        std::env::set_var(VAR, "-5");
-        assert_eq!(system_proxy_reconcile_interval().as_secs(), 30);
-        if let Some(v) = prev {
-            std::env::set_var(VAR, v);
-        } else {
-            std::env::remove_var(VAR);
-        }
+        with_system_proxy_reconcile_env_for_test(Some("-5"), || {
+            assert_eq!(system_proxy_reconcile_interval().as_secs(), 30);
+        });
     }
 
     #[test]
@@ -5524,26 +5523,16 @@ second content
 
     #[test]
     fn system_proxy_reconcile_interval_uses_default_when_env_missing() {
-        const VAR: &str = "BIFROST_SYSTEM_PROXY_RECONCILE_SECS";
-        let prev = std::env::var(VAR).ok();
-        std::env::remove_var(VAR);
-        assert_eq!(system_proxy_reconcile_interval().as_secs(), 30);
-        if let Some(v) = prev {
-            std::env::set_var(VAR, v);
-        }
+        with_system_proxy_reconcile_env_for_test(None, || {
+            assert_eq!(system_proxy_reconcile_interval().as_secs(), 30);
+        });
     }
 
     #[test]
     fn system_proxy_reconcile_interval_ignores_zero_value() {
-        const VAR: &str = "BIFROST_SYSTEM_PROXY_RECONCILE_SECS";
-        let prev = std::env::var(VAR).ok();
-        std::env::set_var(VAR, "0");
-        assert_eq!(system_proxy_reconcile_interval().as_secs(), 30);
-        if let Some(v) = prev {
-            std::env::set_var(VAR, v);
-        } else {
-            std::env::remove_var(VAR);
-        }
+        with_system_proxy_reconcile_env_for_test(Some("0"), || {
+            assert_eq!(system_proxy_reconcile_interval().as_secs(), 30);
+        });
     }
 
     #[test]
