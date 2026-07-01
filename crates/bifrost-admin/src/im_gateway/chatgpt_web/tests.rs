@@ -533,6 +533,7 @@ fn dom_output_state_waits_for_generation_controls_to_finish() {
             "imageCount": 0,
             "pendingOutputStatusText": true,
             "composerVisible": true,
+            "composerDisabled": true,
             "sendButtonVisible": true
         })),
         Some("pending_output_status_text")
@@ -543,6 +544,7 @@ fn dom_output_state_waits_for_generation_controls_to_finish() {
             "imageCount": 0,
             "pendingOutputStatusText": true,
             "composerVisible": true,
+            "composerDisabled": true,
             "sendButtonVisible": true
         })),
         Some("pending_output_status_text")
@@ -553,6 +555,7 @@ fn dom_output_state_waits_for_generation_controls_to_finish() {
             "imageCount": 0,
             "pendingOutputStatusText": true,
             "composerVisible": true,
+            "composerDisabled": true,
             "sendButtonVisible": true
         })),
         Some("pending_output_status_text")
@@ -581,7 +584,20 @@ fn dom_output_state_waits_for_generation_controls_to_finish() {
             "sendButtonVisible": true,
             "sendButtonDisabled": false
         })),
-        Some("send_button_not_ready")
+        None
+    );
+    assert_eq!(
+        interaction::dom_output_in_progress_reason(&json!({
+            "text": "ChatGPT 说：正在思考",
+            "imageCount": 0,
+            "pendingOutputStatusText": true,
+            "composerVisible": true,
+            "composerDisabled": false,
+            "composerTextLength": 0,
+            "sendButtonVisible": true,
+            "sendButtonDisabled": false
+        })),
+        None
     );
     assert_eq!(
         interaction::dom_output_in_progress_reason(&json!({
@@ -629,19 +645,6 @@ fn dom_output_state_waits_for_generation_controls_to_finish() {
             "sendButtonDisabled": false
         })),
         Some("composer_not_visible")
-    );
-    assert_eq!(
-        interaction::dom_output_in_progress_reason(&json!({
-            "text": "partial answer before final state",
-            "imageCount": 0,
-            "pendingOutputStatusText": false,
-            "composerVisible": true,
-            "composerDisabled": true,
-            "composerTextLength": 0,
-            "sendButtonVisible": true,
-            "sendButtonDisabled": true
-        })),
-        Some("composer_disabled")
     );
 }
 

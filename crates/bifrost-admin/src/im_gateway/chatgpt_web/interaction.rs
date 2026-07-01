@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -198,6 +197,13 @@ pub(super) struct WaitedFinal {
     pub(super) had_429_or_fallback: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WaitFinalOptions<'a> {
+    pub(super) duration: std::time::Duration,
+    pub(super) stop_marker_path: &'a Path,
+    pub(super) profile_dir: Option<&'a Path>,
+}
+
 /// Try to construct a `WaitedFinal` directly from the SSE stream detail.
 /// This avoids polling the conversation detail API (which triggers 429).
 ///
@@ -292,21 +298,20 @@ pub(super) async fn wait_final(
     _auth: &AuthState,
     conversation_id: &str,
     _after_time: Option<f64>,
-    duration: std::time::Duration,
-    stop_marker_path: &Path,
-    profile_dir: Option<&Path>,
+    options: WaitFinalOptions<'_>,
 ) -> Result<WaitedFinal, String> {
     // NOTE: This function no longer makes active API requests to ChatGPT.
     // All data should be captured via CDP network interception in wait_send_handoff.
     // This function only serves as a DOM-based fallback when CDP interception fails.
-    let deadline = tokio::time::Instant::now() + duration;
-    let Some(pdir) = profile_dir else {
+    let wait_started = tokio::time::Instant::now();
+    let deadline = wait_started + options.duration;
+    let Some(pdir) = options.profile_dir else {
         return Err("wait_final: no profile_dir available for DOM extraction".to_string());
     };
 
     tracing::info!(
         conversation_id,
-        timeout_secs = duration.as_secs(),
+        timeout_secs = options.duration.as_secs(),
         "chatgpt_web wait_final: DOM-only mode (no API polling)"
     );
 
@@ -315,7 +320,7 @@ pub(super) async fn wait_final(
     let mut ready_candidate: Option<(String, tokio::time::Instant)> = None;
 
     while tokio::time::Instant::now() < deadline {
-        if stop_requested(stop_marker_path).await {
+        if stop_requested(options.stop_marker_path).await {
             return Err(stopped_error());
         }
 
@@ -353,7 +358,7 @@ pub(super) async fn wait_final(
                     .map(|a| a.len())
                     .unwrap_or(0);
                 let ready_signature = dom_ready_signature(&waited);
-                let required_stable_for = required_dom_stable_for(dom_text_len);
+                let required_stable_for = required_dom_stable_for(dom_text_len, dom_image_count);
                 let now = tokio::time::Instant::now();
                 let stable_since = match ready_candidate {
                     Some((ref previous_signature, since))
@@ -1645,16 +1650,12 @@ async fn extract_dom_outcome_inner(cdp: &super::CdpClient) -> DomExtractOutcome 
             (composerEl.value || composerEl.innerText || composerEl.textContent || '').trim().length
           ) : 0;
 
-          const sendButtonCandidates = Array.from(document.querySelectorAll(
-            '[data-testid="send-button"], [data-testid="composer-submit-button"], button[aria-label="Send prompt"], button[aria-label*="发送"]'
-          ));
-          const sendBtn = sendButtonCandidates.find((button) => {{
-            const label = ((button.getAttribute('aria-label') || '') + ' ' + (button.innerText || '')).trim();
-            if (/语音|听写|voice|dictat/i.test(label)) return false;
-            return /send\s*prompt|发送\s*(提示|消息|请求)?/i.test(label) ||
-              button.getAttribute('data-testid') === 'send-button' ||
-              button.getAttribute('data-testid') === 'composer-submit-button';
-          }}) || null;
+          const sendBtn = document.querySelector('[data-testid="send-button"]') ||
+                          document.querySelector('[data-testid="composer-submit-button"]') ||
+                          document.querySelector('button[aria-label="Send prompt"]') ||
+                          document.querySelector('button[aria-label*="发送"]') ||
+                          document.querySelector('button[class*="composer-submit-button"]') ||
+                          document.querySelector('button.composer-submit-btn');
           const sendButtonVisible = isVisible(sendBtn);
           const sendButtonDisabled = sendBtn ? (
             !!sendBtn.disabled ||
@@ -1925,13 +1926,6 @@ async fn extract_dom_outcome_inner(cdp: &super::CdpClient) -> DomExtractOutcome 
             "artifactCount": artifact_count,
             "artifacts": artifacts,
             "toolCalls": data.get("toolCalls").cloned().unwrap_or_else(|| json!([])),
-            "composer": {
-                "visible": data.get("composerVisible").cloned().unwrap_or(Value::Bool(false)),
-                "disabled": data.get("composerDisabled").cloned().unwrap_or(Value::Bool(true)),
-                "textLength": data.get("composerTextLength").cloned().unwrap_or(Value::from(0)),
-                "sendButtonVisible": data.get("sendButtonVisible").cloned().unwrap_or(Value::Bool(false)),
-                "sendButtonDisabled": data.get("sendButtonDisabled").cloned().unwrap_or(Value::Null),
-            },
         }),
         all_texts: if artifact_count > 0 {
             vec![final_text]
@@ -2183,56 +2177,55 @@ pub(super) fn dom_content_is_usable(text: &str, image_count: usize) -> bool {
     !normalized.is_empty() && !dom_text_is_pending_status(normalized)
 }
 
-fn required_dom_stable_for(text_len: usize) -> std::time::Duration {
-    let secs = if text_len < 512 {
-        8
-    } else if text_len < 12_000 {
-        15
-    } else {
-        30
-    };
-    std::time::Duration::from_secs(secs)
-}
-
 fn dom_ready_signature(waited: &WaitedFinal) -> String {
+    let turn_id = waited
+        .final_message
+        .get("turnId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let message_id = waited
+        .final_message
+        .get("messageId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let text = waited
         .final_message
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let turn_id = waited
-        .final_message
-        .get("turnId")
-        .or_else(|| waited.final_message.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     let image_count = waited
         .final_message
-        .get("imageCount")
-        .and_then(Value::as_u64)
+        .get("generatedImages")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .or_else(|| {
+            waited
+                .final_message
+                .get("imageCount")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+        })
         .unwrap_or_default();
     let artifact_count = waited
         .summary
         .get("artifactCount")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    let text_lengths = waited
-        .all_texts
-        .iter()
-        .map(|value| value.len().to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let text_hash = stable_hash_text(text);
     format!(
-        "turn={turn_id};text_hash={text_hash};parts={};part_lens={text_lengths};images={image_count};artifacts={artifact_count}",
+        "{turn_id}\n{message_id}\n{}\n{image_count}\n{artifact_count}\n{text}",
         waited.all_texts.len()
     )
 }
 
-fn stable_hash_text(text: &str) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
+fn required_dom_stable_for(text_len: usize, image_count: usize) -> std::time::Duration {
+    let secs = if image_count > 0 || text_len < 512 {
+        2
+    } else if text_len < 12_000 {
+        3
+    } else {
+        5
+    };
+    std::time::Duration::from_secs(secs)
 }
 
 fn normalize_dom_status_text(text: &str) -> &str {
@@ -2304,6 +2297,29 @@ pub(super) fn dom_output_in_progress_reason(data: &Value) -> Option<&'static str
     {
         return Some("stop_button_visible");
     }
+    if data
+        .get("waitingForCompleteReply")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some("waiting_for_complete_reply");
+    }
+    let composer_visible = data
+        .get("composerVisible")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let composer_disabled = data
+        .get("composerDisabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let composer_text_length = data
+        .get("composerTextLength")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let composer_idle = composer_visible && !composer_disabled && composer_text_length == 0;
+    if composer_idle {
+        return None;
+    }
     let image_count = data
         .get("imageCount")
         .and_then(Value::as_u64)
@@ -2318,50 +2334,20 @@ pub(super) fn dom_output_in_progress_reason(data: &Value) -> Option<&'static str
         return Some("pending_output_status_text");
     }
     if data
-        .get("waitingForCompleteReply")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Some("waiting_for_complete_reply");
-    }
-    if data
         .get("isStreaming")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
         return Some("output_busy");
     }
-    if !data
-        .get("composerVisible")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if !composer_visible {
         return Some("composer_not_visible");
     }
-    if data
-        .get("composerDisabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-    {
+    if composer_disabled {
         return Some("composer_disabled");
     }
-    let composer_text_length = data
-        .get("composerTextLength")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
     if composer_text_length > 0 {
         return Some("composer_has_unsent_text");
-    }
-    let send_button_visible = data
-        .get("sendButtonVisible")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let send_button_disabled = data
-        .get("sendButtonDisabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if send_button_visible && !send_button_disabled {
-        return Some("send_button_not_ready");
     }
     None
 }
@@ -2372,11 +2358,12 @@ mod tests {
     use serde_json::{json, Value};
 
     #[test]
-    fn required_dom_stable_for_is_conservative_for_long_outputs() {
-        assert_eq!(required_dom_stable_for(100).as_secs(), 8);
-        assert_eq!(required_dom_stable_for(8_000).as_secs(), 15);
-        assert_eq!(required_dom_stable_for(12_000).as_secs(), 30);
-        assert_eq!(required_dom_stable_for(40_000).as_secs(), 30);
+    fn required_dom_stable_for_keeps_completed_dom_responsive() {
+        assert_eq!(required_dom_stable_for(100, 0).as_secs(), 2);
+        assert_eq!(required_dom_stable_for(8_000, 0).as_secs(), 3);
+        assert_eq!(required_dom_stable_for(12_000, 0).as_secs(), 5);
+        assert_eq!(required_dom_stable_for(40_000, 0).as_secs(), 5);
+        assert_eq!(required_dom_stable_for(0, 1).as_secs(), 2);
     }
 
     #[test]
