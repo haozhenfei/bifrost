@@ -151,6 +151,7 @@ bifrost rule add local-dev --content "example.com host://127.0.0.1:3000"
 
 # Surge profile 迁移预览（dry-run，不启用运行时）
 bifrost profile import ./surge.conf --dry-run
+bifrost profile effective ./surge.conf
 bifrost profile explain --profile ./surge.conf https://example.com/path
 bifrost profile convert ./surge.conf --to bifrost
 ```
